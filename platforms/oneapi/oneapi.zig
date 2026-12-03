@@ -36,6 +36,15 @@ fn setupOneAPIEnv(driver_path: [:0]const u8) void {
     // that doesn't work because of peer residency likely this:
     // https://github.com/intel/compute-runtime/issues/953
     _ = c.setenv("XLA_ONECCL_COLLECTIVE_PERMUTE_BYPASS_SYCL_P2P", "1", 1);
+    // Above this size oneCCL's SYCL all-reduce switches to its large-message algorithm. With one
+    // process driving several devices, that algorithm's staging copy can fail with
+    // UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY while plenty of memory is free (seen on Arc Pro B70
+    // once collective-permutes ran first). Prefill all-reduces pass the plugin's 32 MiB default
+    // at a few thousand tokens, so keep all-reduce on the simple algorithm, as the plugin already
+    // does for all-gather. That algorithm writes straight into peer device buffers when the
+    // devices have P2P access. oneCCL 2022.2 picks it on Arc for every size in multi-thread mode,
+    // so this can go once the plugin ships 2022.2.
+    _ = c.setenv("CCL_SYCL_ALLREDUCE_SIMPLE_THRESHOLD", "1073741824", 0);
     _ = c.setenv("ONEAPI_DEVICE_SELECTOR", "level_zero:*", 0);
     _ = c.setenv("ZE_ENABLE_ALT_DRIVERS", driver_path, 0);
 }
