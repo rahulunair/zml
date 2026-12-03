@@ -41,13 +41,30 @@ pub const Linear = struct {
     /// Packed zero points hold eight output rows per word, so sharding the output axis
     /// needs it divisible by eight times the mesh size.
     pub fn fromStore(store: zml.io.TensorStore.View, comptime tags: anytype, comptime tag: anytype, comptime mesh: @EnumLiteral(), partitioning: anytype, bias_partitioning: anytype) Linear {
+        return fromStoreImpl(store, tags, tag, mesh, partitioning, bias_partitioning, null);
+    }
+
+    /// A range of output rows of a layer stored along its first axis.
+    pub const Rows = struct { start: i64, count: i64 };
+
+    /// Output rows `rows` of the layer stored under `store`, as `fromStore`: splits a fused
+    /// checkpoint projection into per-part layers. The output axis must be stored first, and
+    /// with packed zero points the range must be a multiple of eight rows.
+    pub fn fromStoreRows(store: zml.io.TensorStore.View, comptime tags: anytype, comptime tag: anytype, comptime mesh: @EnumLiteral(), partitioning: anytype, bias_partitioning: anytype, rows: Rows) Linear {
+        comptime std.debug.assert(tags[0] != tag);
+        return fromStoreImpl(store, tags, tag, mesh, partitioning, bias_partitioning, rows);
+    }
+
+    fn fromStoreImpl(store: zml.io.TensorStore.View, comptime tags: anytype, comptime tag: anytype, comptime mesh: @EnumLiteral(), partitioning: anytype, bias_partitioning: anytype, rows: ?Rows) Linear {
         comptime std.debug.assert(tags.len == 2 and (tags[0] == tag or tags[1] == tag));
         const out_tag = comptime if (tags[0] == tag) tags[1] else tags[0];
-        const bias = store.maybeCreateTensor("bias", .{out_tag}, mesh, bias_partitioning);
+        const bias = maybeCreateRows(store, "bias", .{out_tag}, mesh, bias_partitioning, rows, 1);
 
-        const weight = store.maybeCreateTensor("weight_packed", tags, mesh, partitioning) orelse
-            return .init(store.createTensor("weight", tags, mesh, partitioning), bias, tag);
-        const scales = store.createTensor("weight_scale", tags, mesh, partitioning);
+        const weight = maybeCreateRows(store, "weight_packed", tags, mesh, partitioning, rows, 1) orelse
+            return .init(maybeCreateRows(store, "weight", tags, mesh, partitioning, rows, 1) orelse
+                stdx.debug.panic("Checkpoint has no tensor named {s}weight", .{store.prefix() orelse ""}), bias, tag);
+        const scales = maybeCreateRows(store, "weight_scale", tags, mesh, partitioning, rows, 1) orelse
+            stdx.debug.panic("Checkpoint has no tensor named {s}weight_scale", .{store.prefix() orelse ""});
         const scheme = Quantization.Scheme.classify(weight.shape(), scales.shape()) orelse
             stdx.debug.panic("{s}weight_packed {f} with scales {f} is no supported quantization", .{ store.prefix() orelse "", weight, scales });
         stdx.debug.assert(scheme == .int4_group, "{s}weight_packed is not 4-bit, got {s}", .{ store.prefix() orelse "", @tagName(scheme) });
@@ -56,9 +73,29 @@ pub const Linear = struct {
         linear.quantization = .{
             .scheme = scheme,
             .scales = scales,
-            .zero_points = store.maybeCreateTensor("weight_zero_point", tags, mesh, partitioning),
+            .zero_points = maybeCreateRows(store, "weight_zero_point", tags, mesh, partitioning, rows, quantization.int4_per_word),
         };
         return linear;
+    }
+
+    /// `subkey` from `store`, or with `rows` only those output rows, stored `rows_per_entry`
+    /// to an entry of its first axis.
+    fn maybeCreateRows(store: zml.io.TensorStore.View, subkey: []const u8, comptime tags: anytype, comptime mesh: @EnumLiteral(), partitioning: anytype, rows: ?Rows, rows_per_entry: i64) ?Tensor {
+        const range = rows orelse return store.maybeCreateTensor(subkey, tags, mesh, partitioning);
+        const source = store.getSource(subkey) orelse return null;
+        stdx.debug.assert(
+            @rem(range.start, rows_per_entry) == 0 and @rem(range.count, rows_per_entry) == 0,
+            "rows {}..{} of {s}{s} must be whole entries of {} rows",
+            .{ range.start, range.start + range.count, store.prefix() orelse "", subkey, rows_per_entry },
+        );
+        const sliced = source.sliceFirstAxis(@divExact(range.start, rows_per_entry), @divExact(range.count, rows_per_entry));
+        var shape = sliced.shape.withTags(tags);
+        if (mesh == .replicated) {
+            shape._sharding = .replicated;
+        } else {
+            shape = shape.withPartitioning(store.store.mesh(mesh), partitioning);
+        }
+        return store.createBindingFromSources(&.{sliced}, shape);
     }
 
     pub fn unloadBuffers(self: *zml.Bufferized(Linear)) void {
@@ -343,6 +380,50 @@ test "block128 scaled dot layouts" {
                 try zml.testing.expectClose(io, linear_expected, output.linear, .{ .absolute_tolerance = 0.125, .relative_tolerance = 0.02 });
             }
         }
+    }
+}
+
+test "Linear.fromStoreRows slices every tensor of a pack-quantized layer" {
+    const allocator = std.testing.allocator;
+    const platform = zml.testing.env();
+
+    const n = 32;
+    const k = 256;
+    const groups = 2;
+    const per_word = quantization.int4_per_word;
+    var registry: zml.safetensors.TensorRegistry = .init(allocator);
+    defer registry.deinit();
+    const tensors = [_]struct { []const u8, zml.Shape }{
+        .{ "proj.weight_packed", .init(.{ n, k / per_word }, .i32) },
+        .{ "proj.weight_scale", .init(.{ n, groups }, .bf16) },
+        .{ "proj.weight_zero_point", .init(.{ n / per_word, groups }, .i32) },
+        .{ "proj.bias", .init(.{n}, .bf16) },
+    };
+    for (tensors) |tensor| {
+        try registry.registerTensor(.{ .name = tensor[0], .file_uri = "unused", .shape = tensor[1], .offset = 0 });
+    }
+    var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
+    defer store.deinit();
+
+    const start = 8;
+    const count = 16;
+    const linear: Linear = .fromStoreRows(store.view().withPrefix("proj"), .{ .n, .k }, .k, .replicated, .{}, .{}, .{ .start = start, .count = count });
+    const q = linear.quantization.?;
+    try std.testing.expectEqual(.int4_group, q.scheme);
+
+    // Each slice starts `start` output rows in, and packed zero points `start / 8` words in.
+    const expected = [_]struct { Tensor, i64, i64 }{
+        .{ linear.weight, count, start * (k / per_word) * 4 },
+        .{ q.scales, count, start * groups * 2 },
+        .{ q.zero_points.?, count / per_word, start / per_word * groups * 4 },
+        .{ linear.bias.?, count, start * 2 },
+    };
+    for (expected) |e| {
+        const binding = store.getSourcesById(e[0].id).?;
+        try std.testing.expectEqual(1, binding.tensors.len);
+        try std.testing.expectEqual(e[1], e[0].dim(0));
+        try std.testing.expectEqual(e[1], binding.tensors[0].shape.dim(0));
+        try std.testing.expectEqual(@as(u64, @intCast(e[2])), binding.tensors[0].offset);
     }
 }
 
