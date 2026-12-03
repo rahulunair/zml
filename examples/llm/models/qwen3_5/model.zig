@@ -504,21 +504,9 @@ pub const Mlp = struct {
 
     pub fn init(store: zml.io.TensorStore.View) Mlp {
         return .{
-            .up_proj = .init(
-                store.withPrefix("up_proj").createTensor("weight", .{ .dout, .d }, .model, .{ .dout = .model, .d = .replicated }),
-                store.withPrefix("up_proj").maybeCreateTensor("bias", .{.dout}, .model, .{ .dout = .model }),
-                .d,
-            ),
-            .gate_proj = .init(
-                store.withPrefix("gate_proj").createTensor("weight", .{ .dout, .d }, .model, .{ .dout = .model, .d = .replicated }),
-                store.withPrefix("gate_proj").maybeCreateTensor("bias", .{.dout}, .model, .{ .dout = .model }),
-                .d,
-            ),
-            .down_proj = .init(
-                store.withPrefix("down_proj").createTensor("weight", .{ .d, .dout }, .model, .{ .d = .replicated, .dout = .model }),
-                store.withPrefix("down_proj").maybeCreateTensor("bias", .{.d}, .model, .{ .d = .replicated }),
-                .dout,
-            ),
+            .up_proj = .fromStore(store.withPrefix("up_proj"), .{ .dout, .d }, .d, .model, .{ .dout = .model, .d = .replicated }, .{ .dout = .model }),
+            .gate_proj = .fromStore(store.withPrefix("gate_proj"), .{ .dout, .d }, .d, .model, .{ .dout = .model, .d = .replicated }, .{ .dout = .model }),
+            .down_proj = .fromStore(store.withPrefix("down_proj"), .{ .d, .dout }, .dout, .model, .{ .d = .replicated, .dout = .model }, .{ .d = .replicated }),
         };
     }
 
@@ -552,11 +540,7 @@ pub const SelfAttn = struct {
     o_proj: zml.nn.Linear,
 
     fn initProj(store: zml.io.TensorStore.View, partitions: anytype, bias_partitions: anytype) zml.nn.Linear {
-        return .init(
-            store.createTensor("weight", .{ .dout, .d }, .model, partitions),
-            store.maybeCreateTensor("bias", .{.dout}, .model, bias_partitions),
-            .d,
-        );
+        return .fromStore(store, .{ .dout, .d }, .d, .model, partitions, bias_partitions);
     }
 
     pub fn init(store: zml.io.TensorStore.View, config: Config) !SelfAttn {
@@ -771,19 +755,19 @@ pub const GatedDeltaNet = struct {
     head_v_dim: i64,
     conv_kernel_size: i64,
 
-    fn initProj(store: zml.io.TensorStore.View, partitions: anytype) zml.nn.Linear {
-        return .init(store.createTensor("weight", .{ .dout, .d }, .model, partitions), null, .d);
+    fn initProj(store: zml.io.TensorStore.View, partitions: anytype, bias_partitions: anytype) zml.nn.Linear {
+        return .fromStore(store, .{ .dout, .d }, .d, .model, partitions, bias_partitions);
     }
 
     pub fn init(store: zml.io.TensorStore.View, config: Config) GatedDeltaNet {
         const qk_head_repetition: u32 =
             @intCast(@divExact(config.text_config.linear_num_value_heads, config.text_config.linear_num_key_heads));
         return .{
-            .in_proj_qkv = initProj(store.withPrefix("in_proj_qkv"), .{ .dout = .model, .d = .replicated }),
-            .in_proj_z = initProj(store.withPrefix("in_proj_z"), .{ .dout = .model, .d = .replicated }),
-            .in_proj_b = initProj(store.withPrefix("in_proj_b"), .{ .dout = .model, .d = .replicated }),
-            .in_proj_a = initProj(store.withPrefix("in_proj_a"), .{ .dout = .model, .d = .replicated }),
-            .out_proj = initProj(store.withPrefix("out_proj"), .{ .dout = .replicated, .d = .model }),
+            .in_proj_qkv = initProj(store.withPrefix("in_proj_qkv"), .{ .dout = .model, .d = .replicated }, .{ .dout = .model }),
+            .in_proj_z = initProj(store.withPrefix("in_proj_z"), .{ .dout = .model, .d = .replicated }, .{ .dout = .model }),
+            .in_proj_b = initProj(store.withPrefix("in_proj_b"), .{ .dout = .model, .d = .replicated }, .{ .dout = .model }),
+            .in_proj_a = initProj(store.withPrefix("in_proj_a"), .{ .dout = .model, .d = .replicated }, .{ .dout = .model }),
+            .out_proj = initProj(store.withPrefix("out_proj"), .{ .dout = .replicated, .d = .model }, .{ .dout = .replicated }),
             .conv1d_weight = store.withPrefix("conv1d").createTensor("weight", .{ .out, .in, .kernel_size }, .model, .{ .out = .model, .in = .replicated, .kernel_size = .replicated }),
             .dt_bias = store.createTensor("dt_bias", .{.vh}, .model, .{ .vh = .model }),
             .aLog = store.createTensor("A_log", .{.vh}, .model, .{ .vh = .model }),
