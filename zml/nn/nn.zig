@@ -34,6 +34,33 @@ pub const Linear = struct {
         };
     }
 
+    /// The layer stored under `store`, with its optional `bias`: either `weight`, or the
+    /// `weight_packed`, `weight_scale` and optional `weight_zero_point` of a compressed-tensors
+    /// pack-quantized checkpoint. `tags` name the weight's two stored axes and `tag` the
+    /// contracted one; scales and zero points share the weight's tags and partitioning.
+    /// Packed zero points hold eight output rows per word, so sharding the output axis
+    /// needs it divisible by eight times the mesh size.
+    pub fn fromStore(store: zml.io.TensorStore.View, comptime tags: anytype, comptime tag: anytype, comptime mesh: @EnumLiteral(), partitioning: anytype, bias_partitioning: anytype) Linear {
+        comptime std.debug.assert(tags.len == 2 and (tags[0] == tag or tags[1] == tag));
+        const out_tag = comptime if (tags[0] == tag) tags[1] else tags[0];
+        const bias = store.maybeCreateTensor("bias", .{out_tag}, mesh, bias_partitioning);
+
+        const weight = store.maybeCreateTensor("weight_packed", tags, mesh, partitioning) orelse
+            return .init(store.createTensor("weight", tags, mesh, partitioning), bias, tag);
+        const scales = store.createTensor("weight_scale", tags, mesh, partitioning);
+        const scheme = Quantization.Scheme.classify(weight.shape(), scales.shape()) orelse
+            stdx.debug.panic("{s}weight_packed {f} with scales {f} is no supported quantization", .{ store.prefix() orelse "", weight, scales });
+        stdx.debug.assert(scheme == .int4_group, "{s}weight_packed is not 4-bit, got {s}", .{ store.prefix() orelse "", @tagName(scheme) });
+
+        var linear: Linear = .init(weight, bias, tag);
+        linear.quantization = .{
+            .scheme = scheme,
+            .scales = scales,
+            .zero_points = store.maybeCreateTensor("weight_zero_point", tags, mesh, partitioning),
+        };
+        return linear;
+    }
+
     pub fn unloadBuffers(self: *zml.Bufferized(Linear)) void {
         zml.Buffer.deinitAll(Linear, self);
     }
@@ -48,6 +75,12 @@ pub const Linear = struct {
 
     pub fn forward(self: Linear, x: Tensor, out_dtype: DataType) Tensor {
         if (self.quantization) |q| {
+            // `xla.scaled_dot` has no zero points: INT4 groups dequantize ahead of an ordinary dot.
+            if (q.scheme == .int4_group) {
+                const weight = quantization.dequantizeInt4(self.weight, q, self.tag, x.dtype());
+                const y = x.dot(weight, self.tag).convert(out_dtype);
+                return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
+            }
             if (quantization.quantizeInput(q, x, self.tag, zml.Compiler.current().platform)) |input| {
                 return self.forwardQuantized(input, out_dtype);
             }
@@ -61,6 +94,7 @@ pub const Linear = struct {
     /// Convert to output_dtype before adding bias.
     pub fn forwardQuantized(self: Linear, input: quantization.QuantizedInput, output_dtype: DataType) Tensor {
         stdx.debug.assert(self.quantization != null, "forwardQuantized requires quantized weights", .{});
+        stdx.debug.assert(self.quantization.?.scheme != .int4_group, "int4_group weights take BF16 activations, use forward", .{});
         return self.forwardScaled(input.values, input.scales, input.global_scale, output_dtype);
     }
 
@@ -310,6 +344,93 @@ test "block128 scaled dot layouts" {
             }
         }
     }
+}
+
+test "int4_group Linear matches a host dequantized matmul" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+
+    const m = 3;
+    const n = 16;
+    const k = 256;
+    const group = 128;
+    const groups = k / group;
+    const per_word = quantization.int4_per_word;
+
+    // Codes and zero points packed as compressed-tensors stores them: eight per i32,
+    // lowest bits first, codes along K and zero points along N.
+    var codes: [n][k]u4 = undefined;
+    var zero_points: [n][groups]u4 = undefined;
+    var packed_weight: [n * k / per_word]i32 = @splat(0);
+    var packed_zero_points: [n / per_word * groups]i32 = @splat(0);
+    var scales: [n * groups]zml.floats.BFloat16 = undefined;
+    var x: [m * k]zml.floats.BFloat16 = undefined;
+    var bias: [n]zml.floats.BFloat16 = undefined;
+    for (0..n) |r| {
+        for (0..k) |c| {
+            codes[r][c] = @intCast((7 * r + 3 * c + c / 5) % 16);
+            const word = &packed_weight[r * (k / per_word) + c / per_word];
+            word.* = @bitCast(@as(u32, @bitCast(word.*)) | @as(u32, codes[r][c]) << @intCast(4 * (c % per_word)));
+        }
+        for (0..groups) |g| {
+            zero_points[r][g] = @intCast((5 * r + 9 * g + 2) % 16);
+            const word = &packed_zero_points[(r / per_word) * groups + g];
+            word.* = @bitCast(@as(u32, @bitCast(word.*)) | @as(u32, zero_points[r][g]) << @intCast(4 * (r % per_word)));
+            scales[r * groups + g] = .fromF32(@as(f32, @floatFromInt(1 + (r + 3 * g) % 5)) / 64);
+        }
+        bias[r] = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast(r % 7)) - 3)) / 8);
+    }
+    for (&x, 0..) |*value, i| value.* = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / 7) % 17)) - 8)) / 16);
+
+    const Local = struct {
+        fn forward(input: Tensor, w: Tensor, s: Tensor, zp: Tensor, b: Tensor) Tensor {
+            var linear: Linear = .init(w, b, .k);
+            linear.quantization = .{ .scheme = .int4_group, .scales = s, .zero_points = zp };
+            return linear.forward(input, .f32);
+        }
+    };
+    const shapes = .{
+        Tensor.init(.{ .m = m, .k = k }, .bf16),
+        Tensor.init(.{ .n = n, .k = k / per_word }, .i32),
+        Tensor.init(.{ .n = n, .k = groups }, .bf16),
+        Tensor.init(.{ .n = n / per_word, .k = groups }, .i32),
+        Tensor.init(.{ .n = n }, .bf16),
+    };
+    var exe = try platform.compileFn(allocator, io, Local.forward, shapes, .{});
+    defer exe.deinit();
+    try zml.testing.expectEqualShapes(.init(.{ .m = m, .n = n }, .f32), exe.output_shapes[0]);
+
+    var buffers = [_]zml.Buffer{
+        try .fromBytes(io, platform, shapes[0].shape(), std.mem.asBytes(&x)),
+        try .fromBytes(io, platform, shapes[1].shape(), std.mem.asBytes(&packed_weight)),
+        try .fromBytes(io, platform, shapes[2].shape(), std.mem.asBytes(&scales)),
+        try .fromBytes(io, platform, shapes[3].shape(), std.mem.asBytes(&packed_zero_points)),
+        try .fromBytes(io, platform, shapes[4].shape(), std.mem.asBytes(&bias)),
+    };
+    defer for (&buffers) |*buffer| buffer.deinit();
+    var output: zml.Buffer = undefined;
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    runner.run(io, .{ buffers[0], buffers[1], buffers[2], buffers[3], buffers[4] }, .{&output}, .{ .wait = true });
+    defer output.deinit();
+
+    const expected = try Slice.alloc(allocator, exe.output_shapes[0]);
+    defer expected.free(allocator);
+    for (0..m) |i| {
+        for (0..n) |r| {
+            var acc: f32 = 0;
+            for (0..k) |c| {
+                const code: f32 = @floatFromInt(codes[r][c]);
+                const zero: f32 = @floatFromInt(zero_points[r][c / group]);
+                // The layer dequantizes into the activations' BF16.
+                const weight: zml.floats.BFloat16 = .fromF32((code - zero) * scales[r * groups + c / group].toF32());
+                acc += x[i * k + c].toF32() * weight.toF32();
+            }
+            expected.items(f32)[i * n + r] = acc + bias[r].toF32();
+        }
+    }
+    try zml.testing.expectClose(io, expected, output, .{ .absolute_tolerance = 0.05, .relative_tolerance = 0.01 });
 }
 
 /// `shape` with every dimension collapsed to 1
