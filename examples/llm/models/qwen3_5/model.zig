@@ -868,7 +868,16 @@ pub const GatedDeltaNet = struct {
         };
 
         const kernel = self.conv1d_weight;
-        var mixed_qkv = zml.Tensor.conv1d(
+        var mixed_qkv = if (use_cached_state) blk: {
+            // Decode has a single output over exactly one kernel window: the depthwise
+            // convolution is a weighted sum along `.s`, which keeps the axis at size 1.
+            // Elementwise ops also stay in the fused graph, where a convolution call does not
+            // (oneAPI's oneDNN convolution races with command-buffer replay).
+            const taps = kernel.squeeze(.in).rename(.{ .out = .mix, .kernel_size = .s }).transpose(.{ .s, .mix });
+            const window = conv_input.convert(.f32);
+            stdx.debug.assert(window.dim(.s) == taps.dim(.s), "decode conv window {f} must match kernel {f}", .{ window, taps });
+            break :blk window.mul(taps.convert(.f32).broad(window.shape())).sum(.s).convert(conv_input.dtype());
+        } else zml.Tensor.conv1d(
             conv_input,
             kernel,
             .{
@@ -884,13 +893,8 @@ pub const GatedDeltaNet = struct {
                 .output_spatial_dimensions = 1,
                 .feature_group_count = conv_dim,
             },
-        )
-            .silu();
-
-        if (use_cached_state) {
-            mixed_qkv = mixed_qkv.slice(.s, .{ .start = mixed_qkv.dim(.s) - 1, .end = mixed_qkv.dim(.s) });
-        }
-        mixed_qkv = mixed_qkv.withPartitioning(.model, .{ .s = .replicated, .mix = .model });
+        );
+        mixed_qkv = mixed_qkv.silu().withPartitioning(.model, .{ .s = .replicated, .mix = .model });
 
         const z = self.in_proj_z.forward(x_in, x_in.dtype())
             .splitAxis(.dout, .{ .vh = self.num_v_heads, .vhd = self.head_v_dim });
