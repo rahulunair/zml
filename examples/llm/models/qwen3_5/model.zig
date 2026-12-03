@@ -754,12 +754,18 @@ pub const TextRotaryEmbedding = struct {
 };
 
 pub const GatedDeltaNet = struct {
-    in_proj_qkv: zml.nn.Linear,
+    // The checkpoint stacks the query, key and value channels of `in_proj_qkv` and `conv1d`.
+    // Each part is loaded on its own and sharded by heads, see `groupByKeyHead`.
+    in_proj_q: zml.nn.Linear,
+    in_proj_k: zml.nn.Linear,
+    in_proj_v: zml.nn.Linear,
     in_proj_z: zml.nn.Linear,
     in_proj_b: zml.nn.Linear,
     in_proj_a: zml.nn.Linear,
     out_proj: zml.nn.Linear,
-    conv1d_weight: zml.Tensor,
+    conv1d_q: zml.Tensor,
+    conv1d_k: zml.Tensor,
+    conv1d_v: zml.Tensor,
     dt_bias: zml.Tensor,
     aLog: zml.Tensor,
     norm: RmsNormGated,
@@ -775,16 +781,37 @@ pub const GatedDeltaNet = struct {
         return .init(store.createTensor("weight", .{ .dout, .d }, .model, partitions), null, .d);
     }
 
+    /// Rows `[start, start + count)` of the checkpoint tensor `subkey`.
+    fn createRows(store: zml.io.TensorStore.View, subkey: []const u8, tags: anytype, partitioning: anytype, start: i64, count: i64) zml.Tensor {
+        const source = store.getSource(subkey) orelse
+            stdx.debug.panic("Checkpoint has no tensor named {s}{s}", .{ store.prefix() orelse "", subkey });
+        const rows = source.sliceFirstAxis(start, count);
+        const shape = rows.shape.withTags(tags).withPartitioning(store.store.mesh(.model), partitioning);
+        return store.createBindingFromSources(&.{rows}, shape);
+    }
+
     pub fn init(store: zml.io.TensorStore.View, config: Config) GatedDeltaNet {
         const qk_head_repetition: u32 =
             @intCast(@divExact(config.text_config.linear_num_value_heads, config.text_config.linear_num_key_heads));
+        const key_dim = config.text_config.linear_num_key_heads * config.text_config.linear_key_head_dim;
+        const value_dim = config.text_config.linear_num_value_heads * config.text_config.linear_value_head_dim;
+        const qkv = store.withPrefix("in_proj_qkv");
+        const conv = store.withPrefix("conv1d");
+        const proj_tags = .{ .dout, .d };
+        const proj_partitions = .{ .dout = .model, .d = .replicated };
+        const conv_tags = .{ .out, .in, .kernel_size };
+        const conv_partitions = .{ .out = .model, .in = .replicated, .kernel_size = .replicated };
         return .{
-            .in_proj_qkv = initProj(store.withPrefix("in_proj_qkv"), .{ .dout = .model, .d = .replicated }),
+            .in_proj_q = .init(createRows(qkv, "weight", proj_tags, proj_partitions, 0, key_dim), null, .d),
+            .in_proj_k = .init(createRows(qkv, "weight", proj_tags, proj_partitions, key_dim, key_dim), null, .d),
+            .in_proj_v = .init(createRows(qkv, "weight", proj_tags, proj_partitions, 2 * key_dim, value_dim), null, .d),
             .in_proj_z = initProj(store.withPrefix("in_proj_z"), .{ .dout = .model, .d = .replicated }),
             .in_proj_b = initProj(store.withPrefix("in_proj_b"), .{ .dout = .model, .d = .replicated }),
             .in_proj_a = initProj(store.withPrefix("in_proj_a"), .{ .dout = .model, .d = .replicated }),
             .out_proj = initProj(store.withPrefix("out_proj"), .{ .dout = .replicated, .d = .model }),
-            .conv1d_weight = store.withPrefix("conv1d").createTensor("weight", .{ .out, .in, .kernel_size }, .model, .{ .out = .model, .in = .replicated, .kernel_size = .replicated }),
+            .conv1d_q = createRows(conv, "weight", conv_tags, conv_partitions, 0, key_dim),
+            .conv1d_k = createRows(conv, "weight", conv_tags, conv_partitions, key_dim, key_dim),
+            .conv1d_v = createRows(conv, "weight", conv_tags, conv_partitions, 2 * key_dim, value_dim),
             .dt_bias = store.createTensor("dt_bias", .{.vh}, .model, .{ .vh = .model }),
             .aLog = store.createTensor("A_log", .{.vh}, .model, .{ .vh = .model }),
             .norm = RmsNormGated.init(store.withPrefix("norm"), config.text_config.rms_norm_eps),
@@ -867,6 +894,16 @@ pub const GatedDeltaNet = struct {
         return padded.slice(.s, .dyn(active_length.convert(.i64), left_pad));
     }
 
+    /// Stacks query, key and value channels along `.mix` grouped by key head, as
+    /// `[q_0 k_0 v_0 | q_1 k_1 v_1 | ...]` where `v_i` are the value heads that share key head
+    /// `i`. Unlike the checkpoint's `[q | k | v]` order, a contiguous shard of `.mix` then holds
+    /// whole groups, so each device computes its heads end to end without resharding.
+    fn groupByKeyHead(self: GatedDeltaNet, q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, axis: anytype) zml.Tensor {
+        const split = .{ .kh = self.num_k_heads, .c = .auto };
+        return zml.Tensor.concatenate(&.{ q.splitAxis(axis, split), k.splitAxis(axis, split), v.splitAxis(axis, split) }, .c)
+            .merge(.{ .mix = .{ .kh, .c } });
+    }
+
     pub fn forward(self: GatedDeltaNet, x: zml.Tensor, cache: KvCache.GatedDeltaNetCache, active_length: zml.Tensor) struct { zml.Tensor, KvCache.GatedDeltaNetCache } {
         const key_dim = self.num_k_heads * self.head_k_dim;
         const value_dim = self.num_v_heads * self.head_v_dim;
@@ -874,16 +911,21 @@ pub const GatedDeltaNet = struct {
         const left_pad = self.conv_kernel_size - 1;
 
         const x_in = x.withPartitioning(.model, .{ .d = .replicated });
-        const projected_qkv = self.in_proj_qkv.forward(x_in, x_in.dtype())
-            .rename(.{ .dout = .mix })
-            .withPartitioning(.model, .{ .s = .replicated, .mix = .model });
+        const projected_qkv = self.groupByKeyHead(
+            self.in_proj_q.forward(x_in, x_in.dtype()),
+            self.in_proj_k.forward(x_in, x_in.dtype()),
+            self.in_proj_v.forward(x_in, x_in.dtype()),
+            .dout,
+        ).withPartitioning(.model, .{ .s = .replicated, .mix = .model });
         const use_cached_state = x.dim(.s) == 1 and left_pad > 0;
         const conv_input = b: {
             if (use_cached_state) break :b zml.Tensor.concatenate(&.{ cache.convState(), projected_qkv }, .s);
             break :b projected_qkv;
         };
 
-        const kernel = self.conv1d_weight;
+        const kernel = self.groupByKeyHead(self.conv1d_q, self.conv1d_k, self.conv1d_v, .out)
+            .rename(.{ .mix = .out })
+            .withPartitioning(.model, .{ .out = .model });
         var mixed_qkv = zml.Tensor.conv1d(
             conv_input,
             kernel,
@@ -913,15 +955,18 @@ pub const GatedDeltaNet = struct {
         const b = self.in_proj_b.forward(x_in, x_in.dtype()).rename(.{ .dout = .vh });
         const a = self.in_proj_a.forward(x_in, x_in.dtype()).rename(.{ .dout = .vh });
 
-        const query = mixed_qkv
-            .slice(.mix, .{ .start = 0, .end = key_dim })
-            .splitAxis(.mix, .{ .kh = self.num_k_heads, .khd = self.head_k_dim });
-        const key = mixed_qkv
-            .slice(.mix, .{ .start = key_dim, .end = 2 * key_dim })
-            .splitAxis(.mix, .{ .kh = self.num_k_heads, .khd = self.head_k_dim });
-        const value = mixed_qkv
-            .slice(.mix, .{ .start = 2 * key_dim, .end = 2 * key_dim + value_dim })
-            .splitAxis(.mix, .{ .vh = self.num_v_heads, .vhd = self.head_v_dim });
+        const grouped_qkv = mixed_qkv.splitAxis(.mix, .{ .kh = self.num_k_heads, .c = .auto });
+        const query = grouped_qkv
+            .slice(.c, .{ .start = 0, .end = self.head_k_dim })
+            .rename(.{ .c = .khd });
+        const key = grouped_qkv
+            .slice(.c, .{ .start = self.head_k_dim, .end = 2 * self.head_k_dim })
+            .rename(.{ .c = .khd });
+        // Value head `kh * qk_head_repetition + r` shares key head `kh`, matching `stutter1d` below.
+        const value = grouped_qkv
+            .slice(.c, .{ .start = 2 * self.head_k_dim, .end = grouped_qkv.dim(.c) })
+            .splitAxis(.c, .{ .r = self.qk_head_repetition, .vhd = self.head_v_dim })
+            .merge(.{ .vh = .{ .kh, .r } });
 
         const beta = b.sigmoid();
         const aLog_type = self.aLog.dtype();
