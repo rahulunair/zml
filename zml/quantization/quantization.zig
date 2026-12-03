@@ -11,10 +11,15 @@ const Tensor = zml.Tensor;
 
 pub const nvfp4_block_size = 16;
 pub const mx_block_size = 32;
+/// INT4 codes per `i32` word in packed storage.
+pub const int4_per_word = 8;
 
 pub const Quantization = struct {
     scheme: Scheme, // decided when the checkpoint is read
     scales: Tensor,
+    /// `int4_group` only: one 4-bit zero point per scale, `u4` with the scales' shape or
+    /// eight per `i32` word along the output axis. Absent means the symmetric midpoint 8.
+    zero_points: ?Tensor = null,
     global_scale: ?GlobalScale = null,
     input_scale: ?GlobalScale = null,
     /// HACK: `scales` is stored in the 128x4 blocked layout of Blackwell's block-scaled mma.
@@ -59,12 +64,22 @@ pub const Quantization = struct {
         /// f8e4m3fn values, one scale for the whole tensor. Spelled `[1, 1]` rather than as a
         /// scalar: XLA's composite rewriter requires the scale to have the operand's rank.
         fp8_per_tensor,
+        /// Weight-only 4-bit integers (W4A16, as AWQ and GPTQ produce): `(code - zero_point) * scale`
+        /// with one float scale and one optional zero point per group of contracted values.
+        /// Codes are `u4`, or eight per `i32` word lowest bits first, as compressed-tensors'
+        /// pack-quantized format stores them.
+        int4_group,
 
         pub fn accepts(self: Scheme, weight: Shape, scale: Shape) bool {
             if (weight.rank() != 2) return false;
 
             const n = weight.dim(0);
-            const k = if (isPackedFp4(self, weight.dtype())) 2 * weight.dim(1) else weight.dim(1);
+            const k = if (isPackedFp4(self, weight.dtype()))
+                2 * weight.dim(1)
+            else if (self == .int4_group and weight.dtype() == .i32)
+                int4_per_word * weight.dim(1)
+            else
+                weight.dim(1);
 
             return switch (self) {
                 .nvfp4 => (weight.dtype() == .u8 or weight.dtype() == .f4e2m1) and
@@ -88,6 +103,11 @@ pub const Quantization = struct {
                     scale.count() > 1 and scale.rank() == 2 and
                     scale.dim(0) == (std.math.divCeil(i64, n, 128) catch unreachable) and
                     scale.dim(1) == (std.math.divCeil(i64, k, 128) catch unreachable),
+                // Groups never straddle a packed word.
+                .int4_group => (weight.dtype() == .u4 or weight.dtype() == .i32) and
+                    (scale.dtype() == .bf16 or scale.dtype() == .f16 or scale.dtype() == .f32) and
+                    scale.rank() == 2 and scale.dim(0) == n and scale.dim(1) > 0 and
+                    @rem(k, scale.dim(1)) == 0 and @rem(@divExact(k, scale.dim(1)), int4_per_word) == 0,
             };
         }
 
@@ -143,8 +163,58 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
                 else => unreachable,
             };
         },
-        .mxfp8, .mxfp4, .fp8_per_channel, .fp8_per_tensor => null,
+        // INT4 weights pair with BF16 activations.
+        .mxfp8, .mxfp4, .fp8_per_channel, .fp8_per_tensor, .int4_group => null,
     };
+}
+
+/// The `[n, k]` codes of an `int4_group` weight, as `u4`. `axis` names k, which must be
+/// the minor axis: packed words hold consecutive k, lowest bits first.
+pub fn unpackInt4(weight: Tensor, axis: anytype) Tensor {
+    stdx.debug.assert(weight.rank() == 2 and weight.axis(axis) == 1, "unpackInt4 expects a [n, k] weight packed along its minor {any} axis, got {f}", .{ axis, weight });
+    return switch (weight.dtype()) {
+        .u4 => weight,
+        .i32 => blk: {
+            const k_tag = weight.shape().tag(1);
+            break :blk weight.bitCast(.u4).merge(.{ .k_codes = .{ k_tag, .bitcast } }).renameTag(.k_codes, k_tag);
+        },
+        else => stdx.debug.panic("unpackInt4 expects u4 or i32-packed codes, got {f}", .{weight}),
+    };
+}
+
+/// The `[n, groups]` zero points of an `int4_group` weight, as `u4`.
+fn unpackInt4ZeroPoints(zero_points: Tensor, scales: Shape) Tensor {
+    return switch (zero_points.dtype()) {
+        .u4 => zero_points,
+        // [n / 8, groups] words: zero points of consecutive rows share a word.
+        .i32 => zero_points.bitCast(.u4).transpose(.{ 0, 2, 1 }).reshape(scales.withDtype(.u4)),
+        else => stdx.debug.panic("int4_group zero points must be u4 or i32-packed, got {f}", .{zero_points}),
+    };
+}
+
+/// The values an `int4_group` weight stands for, `(code - zero_point) * scale`, as `dtype`.
+/// `axis` names the contracted axis, minor in storage; scales are `[n, k / group]`.
+pub fn dequantizeInt4(weight: Tensor, quantization: Quantization, axis: anytype, dtype: DataType) Tensor {
+    stdx.debug.assert(quantization.scheme == .int4_group, "dequantizeInt4 expects an int4_group weight, got {s}", .{@tagName(quantization.scheme)});
+    const codes = unpackInt4(weight, axis);
+    const scales = quantization.scales;
+    stdx.debug.assert(scales.rank() == 2 and scales.dim(0) == codes.dim(0) and @rem(codes.dim(1), scales.dim(1)) == 0, "int4_group scales must be [n, k / group] for codes {f}, got {f}", .{ codes, scales });
+
+    const k_tag = codes.shape().tag(1);
+    const grouped = codes.convert(.f32).splitAxis(1, .{ .int4_groups = scales.dim(1), .int4_group = @divExact(codes.dim(1), scales.dim(1)) });
+    // One value per group, broadcast over the group's codes.
+    const per_group = grouped.shape().setDim(2, 1);
+    const zero_points = if (quantization.zero_points) |zp|
+        unpackInt4ZeroPoints(zp, scales.shape()).convert(.f32).reshape(per_group).broad(grouped.shape())
+    else
+        Tensor.scalar(8, .f32).broad(grouped.shape());
+
+    return grouped
+        .sub(zero_points)
+        .mul(scales.convert(.f32).reshape(per_group).broad(grouped.shape()))
+        .merge(.{ .k_values = .{ .int4_groups, .int4_group } })
+        .renameTag(.k_values, k_tag)
+        .convert(dtype);
 }
 
 pub fn quantizeMxfp4(x: Tensor, axis: anytype) QuantizedInput {
@@ -487,6 +557,95 @@ test "Quantization.Scheme.classify" {
         .init(.{ .dout = 128, .d = 128 }, .f8e4m3fn),
         .init(.{ .dout = 1, .sc = 1 }, .bf16),
     ));
+
+    // ulkaa/Qwen3.8-27B-AWQ-INT4: compressed-tensors pack-quantized, eight codes per i32 and
+    // one bf16 scale per 128 -- so K = 8 * 640 = 5120 and 5120 / 128 = 40.
+    try expect(@as(?Quantization.Scheme, .int4_group), Quantization.Scheme.classify(
+        .init(.{ .dout = 17408, .d = 640 }, .i32),
+        .init(.{ .dout = 17408, .sc = 40 }, .bf16),
+    ));
+    try expect(@as(?Quantization.Scheme, .int4_group), Quantization.Scheme.classify(
+        .init(.{ .dout = 5120, .d = 2176 }, .i32),
+        .init(.{ .dout = 5120, .sc = 136 }, .bf16),
+    ));
+    // Native u4 codes, K no longer packed, with group 32 and f32 scales.
+    try expect(@as(?Quantization.Scheme, .int4_group), Quantization.Scheme.classify(
+        .init(.{ .dout = 4096, .d = 4096 }, .u4),
+        .init(.{ .dout = 4096, .sc = 128 }, .f32),
+    ));
+    // A group of 4 would split a packed word.
+    try expect(@as(?Quantization.Scheme, null), Quantization.Scheme.classify(
+        .init(.{ .dout = 4096, .d = 512 }, .i32),
+        .init(.{ .dout = 4096, .sc = 1024 }, .bf16),
+    ));
+    // Integer codes take float scales only.
+    try expect(@as(?Quantization.Scheme, null), Quantization.Scheme.classify(
+        .init(.{ .dout = 4096, .d = 512 }, .i32),
+        .init(.{ .dout = 4096, .sc = 32 }, .f8e8m0),
+    ));
+}
+
+test "int4_group dequantization matches compressed-tensors pack-quantized" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+
+    // Produced by compressed-tensors 0.12.2 `pack_to_int32` from the signed codes
+    // q[r][c] = (5r + 3c) % 16 - 8 (packed along K) and the zero points
+    // zp[r][j] = (3r + 5j) % 16 - 8 (packed along N), for N = 8, K = 16 and group 8.
+    const packed_weight = [_]i32{
+        1392285232,  -629924168, -1488852091, 801727245,  -57265958, 1948170322,  1105954095,  -916255321,
+        -1775183244, 515396348,  -343593015,  1661839169, 819622942, -1202520938, -2060465821, 229065195,
+    };
+    const packed_zero_points = [_]i32{ 1392285232, -1488852091 };
+    const n = 8;
+    const k = 16;
+    const group = 8;
+    var scales: [n * k / group]zml.floats.BFloat16 = undefined;
+    for (&scales, 0..) |*scale, i| scale.* = .fromF32(0.5 + 0.25 * @as(f32, @floatFromInt((i / 2 + i % 2) % 4)));
+
+    const Local = struct {
+        const Outputs = struct { asymmetric: Tensor, symmetric: Tensor };
+        fn forward(w: Tensor, s: Tensor, zp: Tensor) Outputs {
+            return .{
+                .asymmetric = dequantizeInt4(w, .{ .scheme = .int4_group, .scales = s, .zero_points = zp }, .k, .f32),
+                .symmetric = dequantizeInt4(w, .{ .scheme = .int4_group, .scales = s }, .k, .f32),
+            };
+        }
+    };
+    const w: Tensor = .init(.{ .n = n, .k = k / int4_per_word }, .i32);
+    const s: Tensor = .init(.{ .n = n, .k = k / group }, .bf16);
+    const zp: Tensor = .init(.{ .n = n / int4_per_word, .k = k / group }, .i32);
+    var exe = try platform.compileFn(allocator, io, Local.forward, .{ w, s, zp }, .{});
+    defer exe.deinit();
+    try zml.testing.expectEqualShapes(.init(.{ .n = n, .k = k }, .f32), exe.output_shapes[0]);
+
+    var w_buffer = try zml.Buffer.fromBytes(io, platform, w.shape(), std.mem.asBytes(&packed_weight));
+    defer w_buffer.deinit();
+    var s_buffer = try zml.Buffer.fromBytes(io, platform, s.shape(), std.mem.asBytes(&scales));
+    defer s_buffer.deinit();
+    var zp_buffer = try zml.Buffer.fromBytes(io, platform, zp.shape(), std.mem.asBytes(&packed_zero_points));
+    defer zp_buffer.deinit();
+    var output: zml.Bufferized(Local.Outputs) = undefined;
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    runner.run(io, .{ w_buffer, s_buffer, zp_buffer }, .{&output}, .{ .wait = true });
+    defer zml.Buffer.deinitAll(Local.Outputs, &output);
+
+    var asymmetric = try output.asymmetric.toSliceAlloc(allocator, io);
+    defer asymmetric.free(allocator);
+    var symmetric = try output.symmetric.toSliceAlloc(allocator, io);
+    defer symmetric.free(allocator);
+    for (0..n) |r| {
+        for (0..k) |c| {
+            const q: f32 = @floatFromInt(@as(i32, @intCast((5 * r + 3 * c) % 16)) - 8);
+            const z: f32 = @floatFromInt(@as(i32, @intCast((3 * r + 5 * (c / group)) % 16)) - 8);
+            const scale = scales[r * (k / group) + c / group].toF32();
+            try std.testing.expectEqual((q - z) * scale, asymmetric.constItems(f32)[r * k + c]);
+            // Without zero points the codes are centered on 8, which is where the signed q sits.
+            try std.testing.expectEqual(q * scale, symmetric.constItems(f32)[r * k + c]);
+        }
+    }
 }
 
 test "block FP8 quantization preserves axes and reconstructs constant blocks in FN and FNUZ" {

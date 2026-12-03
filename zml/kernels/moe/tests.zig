@@ -127,6 +127,7 @@ fn linear(shape: Shape, scheme: ?zml.Quantization.Scheme, bias: bool, multiplier
         .fp8_per_channel => .init(.{ shape.dim(0), shape.dim(1), 1 }, .f32),
         .fp8_block128 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 128), @divExact(shape.dim(2), 128) }, .f32),
         .fp8_block32 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 32), @divExact(shape.dim(2), 32) }, .f32),
+        .int4_group => unreachable,
     };
 
     const scales = Tensor.arange(.{ .end = @intCast(scale_shape.count()) }, .i32)

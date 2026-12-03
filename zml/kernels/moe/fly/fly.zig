@@ -185,6 +185,8 @@ fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, rout
         },
         .mxfp8 => return .{ .input = if (opts.quantize_input) fly.RoundMxfp8.call(input) else input },
         .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => return .{ .input = input },
+        // `Backend.auto` rejects INT4 experts.
+        .int4_group => unreachable,
     }
 }
 
