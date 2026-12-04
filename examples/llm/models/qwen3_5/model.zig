@@ -902,31 +902,15 @@ pub const GatedDeltaNet = struct {
         const left_pad = self.conv_kernel_size - 1;
 
         const x_in = x.withPartitioning(.model, .{ .d = .replicated });
-        const projected_qkv = self.groupByKeyHead(
-            self.in_proj_q.forward(x_in, x_in.dtype()),
-            self.in_proj_k.forward(x_in, x_in.dtype()),
-            self.in_proj_v.forward(x_in, x_in.dtype()),
-            .dout,
-        ).withPartitioning(.model, .{ .s = .replicated, .mix = .model });
+        const projected_qkv = self.projectQkv(x_in);
         const use_cached_state = x.dim(.s) == 1 and left_pad > 0;
         const conv_input = b: {
             if (use_cached_state) break :b zml.Tensor.concatenate(&.{ cache.convState(), projected_qkv }, .s);
             break :b projected_qkv;
         };
 
-        const kernel = self.groupByKeyHead(self.conv1d_q, self.conv1d_k, self.conv1d_v, .out)
-            .rename(.{ .mix = .out })
-            .withPartitioning(.model, .{ .out = .model });
-        var mixed_qkv = if (use_cached_state) blk: {
-            // Decode has a single output over exactly one kernel window: the depthwise
-            // convolution is a weighted sum along `.s`, which keeps the axis at size 1.
-            // Elementwise ops also stay in the fused graph, where a convolution call does not
-            // (oneAPI's oneDNN convolution races with command-buffer replay).
-            const taps = kernel.squeeze(.in).rename(.{ .out = .mix, .kernel_size = .s }).transpose(.{ .s, .mix });
-            const window = conv_input.convert(.f32);
-            stdx.debug.assert(window.dim(.s) == taps.dim(.s), "decode conv window {f} must match kernel {f}", .{ window, taps });
-            break :blk window.mul(taps.convert(.f32).broad(window.shape())).sum(.s).convert(conv_input.dtype());
-        } else zml.Tensor.conv1d(
+        const kernel = self.convKernel();
+        const mixed_qkv = if (use_cached_state) convolveCached(conv_input, kernel) else zml.Tensor.conv1d(
             conv_input,
             kernel,
             .{
@@ -943,14 +927,76 @@ pub const GatedDeltaNet = struct {
                 .feature_group_count = conv_dim,
             },
         );
-        mixed_qkv = mixed_qkv.silu().withPartitioning(.model, .{ .s = .replicated, .mix = .model });
+        const rule = self.ruleInputs(x_in, mixed_qkv);
+        const core_attn_out, const last_recurrent_state = recurrentGatedDeltaRule(
+            rule.query,
+            rule.key,
+            rule.value,
+            rule.g,
+            rule.beta,
+            b: {
+                if (use_cached_state) break :b cache.recurrentState();
+                break :b null;
+            },
+            active_length,
+        );
+
+        const updated_cache = cache.update(
+            if (use_cached_state) buildUpdatedConvState(conv_input, left_pad) else buildUpdatedConvStateFromPrefix(projected_qkv, left_pad, active_length),
+            last_recurrent_state,
+        );
+        return .{ self.projectOutput(core_attn_out, rule.z), updated_cache };
+    }
+
+    fn projectQkv(self: GatedDeltaNet, x_in: zml.Tensor) zml.Tensor {
+        return self.groupByKeyHead(
+            self.in_proj_q.forward(x_in, x_in.dtype()),
+            self.in_proj_k.forward(x_in, x_in.dtype()),
+            self.in_proj_v.forward(x_in, x_in.dtype()),
+            .dout,
+        ).withPartitioning(.model, .{ .s = .replicated, .mix = .model });
+    }
+
+    fn convKernel(self: GatedDeltaNet) zml.Tensor {
+        return self.groupByKeyHead(self.conv1d_q, self.conv1d_k, self.conv1d_v, .out)
+            .rename(.{ .mix = .out })
+            .withPartitioning(.model, .{ .out = .model });
+    }
+
+    /// The causal depthwise convolution of `conv_input`, whose first `kernel_size - 1`
+    /// positions are cached context: one output per later position. Each output is a weighted
+    /// sum over its kernel window, so the ops stay elementwise and in the fused graph, where a
+    /// convolution call does not (oneAPI's oneDNN convolution races with command-buffer replay).
+    fn convolveCached(conv_input: zml.Tensor, kernel: zml.Tensor) zml.Tensor {
+        const taps = kernel.squeeze(.in).rename(.{ .out = .mix, .kernel_size = .s }).transpose(.{ .s, .mix });
+        const kernel_size = taps.dim(.s);
+        const windows = zml.Compiler.current().alloc(zml.Tensor, @intCast(conv_input.dim(.s) - kernel_size + 1));
+        for (windows, 0..) |*window, start| {
+            window.* = conv_input.slice(.s, .{ .start = @intCast(start), .end = @as(i64, @intCast(start)) + kernel_size }).convert(.f32);
+        }
+        const stacked = zml.Tensor.stack(windows, .s, .t);
+        return stacked.mul(taps.convert(.f32).broad(stacked.shape())).sum(.s).squeeze(.s).rename(.{ .t = .s }).convert(conv_input.dtype());
+    }
+
+    const RuleInputs = struct {
+        query: zml.Tensor,
+        key: zml.Tensor,
+        value: zml.Tensor,
+        g: zml.Tensor,
+        beta: zml.Tensor,
+        z: zml.Tensor,
+    };
+
+    /// The gated delta rule inputs from the convolved `mixed_qkv` and the layer input `x_in`.
+    fn ruleInputs(self: GatedDeltaNet, x_in: zml.Tensor, mixed_qkv: zml.Tensor) RuleInputs {
+        const activated_qkv = mixed_qkv.silu().withPartitioning(.model, .{ .s = .replicated, .mix = .model });
 
         const z = self.in_proj_z.forward(x_in, x_in.dtype())
             .splitAxis(.dout, .{ .vh = self.num_v_heads, .vhd = self.head_v_dim });
         const b = self.in_proj_b.forward(x_in, x_in.dtype()).rename(.{ .dout = .vh });
         const a = self.in_proj_a.forward(x_in, x_in.dtype()).rename(.{ .dout = .vh });
 
-        const grouped_qkv = mixed_qkv.splitAxis(.mix, .{ .kh = self.num_k_heads, .c = .auto });
+        const grouped_qkv = activated_qkv.splitAxis(.mix, .{ .kh = self.num_k_heads, .c = .auto });
         const query = grouped_qkv
             .slice(.c, .{ .start = 0, .end = self.head_k_dim })
             .rename(.{ .c = .khd });
@@ -967,28 +1013,17 @@ pub const GatedDeltaNet = struct {
         const aLog_type = self.aLog.dtype();
         const g = self.aLog.broad(a.shape()).exp().mul(zml.nn.softplus(a.convert(aLog_type).add(self.dt_bias.convert(aLog_type).broad(a.shape())), .{})).negate();
 
-        const query_for_rule = b: {
-            if (self.qk_head_repetition == 1) break :b query;
-            break :b query.stutter1d(query.axis(.kh), self.qk_head_repetition);
+        return .{
+            .query = if (self.qk_head_repetition == 1) query else query.stutter1d(query.axis(.kh), self.qk_head_repetition),
+            .key = if (self.qk_head_repetition == 1) key else key.stutter1d(key.axis(.kh), self.qk_head_repetition),
+            .value = value,
+            .g = g,
+            .beta = beta,
+            .z = z,
         };
-        const key_for_rule = b: {
-            if (self.qk_head_repetition == 1) break :b key;
-            break :b key.stutter1d(key.axis(.kh), self.qk_head_repetition);
-        };
+    }
 
-        const core_attn_out, const last_recurrent_state = recurrentGatedDeltaRule(
-            query_for_rule,
-            key_for_rule,
-            value,
-            g,
-            beta,
-            b: {
-                if (use_cached_state) break :b cache.recurrentState();
-                break :b null;
-            },
-            active_length,
-        );
-
+    fn projectOutput(self: GatedDeltaNet, core_attn_out: zml.Tensor, z: zml.Tensor) zml.Tensor {
         const core_attn_out_normed = self.norm
             .forward(
                 core_attn_out.rename(.{ .vhd = .d }),
@@ -996,15 +1031,10 @@ pub const GatedDeltaNet = struct {
             )
             .rename(.{ .d = .vhd });
 
-        const output = self.out_proj
+        return self.out_proj
             .forward(core_attn_out_normed.merge(.{ .d = .{ .vh, .vhd } }), core_attn_out_normed.dtype())
             .rename(.{ .dout = .d })
             .withPartitioning(.model, .{ .d = .replicated });
-        const updated_cache = cache.update(
-            if (use_cached_state) buildUpdatedConvState(conv_input, left_pad) else buildUpdatedConvStateFromPrefix(projected_qkv, left_pad, active_length),
-            last_recurrent_state,
-        );
-        return .{ output, updated_cache };
     }
 };
 
