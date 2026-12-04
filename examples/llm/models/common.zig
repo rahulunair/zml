@@ -9,11 +9,15 @@ pub const SessionOptions = struct {
 
 pub const GenerationOptions = struct {
     sampling_strategy: zml.nn.SamplingStrategy = .{},
+    /// Tokens drafted per decoding step for speculative decoding, 0 to decode one token at a time.
+    draft_tokens: u32 = 0,
 };
 
 pub const Phase = enum {
     prefill,
     decode,
+    /// Checks the tokens drafted for speculative decoding.
+    verify,
 
     pub fn isPrefill(self: Phase) bool {
         return self == .prefill;
@@ -27,6 +31,7 @@ pub const Phase = enum {
         return switch (self) {
             .prefill => "Compiling prefill " ++ component ++ "...",
             .decode => "Compiling decode " ++ component ++ "...",
+            .verify => "Compiling verify " ++ component ++ "...",
         };
     }
 
@@ -34,6 +39,7 @@ pub const Phase = enum {
         return switch (self) {
             .prefill => "llm_" ++ model_name ++ "_prefill_" ++ component,
             .decode => "llm_" ++ model_name ++ "_decode_" ++ component,
+            .verify => "llm_" ++ model_name ++ "_verify_" ++ component,
         };
     }
 

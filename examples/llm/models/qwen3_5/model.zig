@@ -30,6 +30,8 @@ pub const TextConfig = struct {
     linear_num_key_heads: i64,
     linear_num_value_heads: i64,
     linear_value_head_dim: i64,
+    // Multi-token prediction
+    mtp_num_hidden_layers: i64 = 0,
 };
 
 // Each layer uses either: full attention (SelfAttn) or linear attention (GatedDeltaNet).
@@ -61,6 +63,7 @@ pub const LoadedModel = struct {
         const options: Model.GenOptions = .{
             .sampling_strategy = generation.sampling_strategy,
             .max_seq_len = parsed_config.value.text_config.max_position_embeddings,
+            .draft_tokens = generation.draft_tokens,
         };
 
         return .{
@@ -108,8 +111,7 @@ pub const LoadedModel = struct {
 
     pub fn unloadBuffers(self: *const LoadedModel, buffers: *Buffers, allocator: std.mem.Allocator) void {
         _ = self;
-        TextModel.unloadBuffers(&buffers.text_model, allocator);
-        zml.nn.Linear.unloadBuffers(&buffers.lm_head);
+        Model.unloadBuffers(buffers, allocator);
     }
 
     pub fn compile(
@@ -131,7 +133,13 @@ pub const LoadedModel = struct {
 pub const Buffers = zml.Bufferized(Model);
 
 pub const Model = struct {
-    pub const GenOptions = struct { sampling_strategy: zml.nn.SamplingStrategy = .{}, max_seq_len: i64 };
+    pub const GenOptions = struct {
+        sampling_strategy: zml.nn.SamplingStrategy = .{},
+        max_seq_len: i64,
+        /// Tokens drafted per decoding step by the multi-token prediction head, 0 to decode
+        /// without speculation.
+        draft_tokens: u32 = 0,
+    };
 
     pub const SpecialTokens = struct {
         im_start_token_id: u32,
@@ -141,6 +149,8 @@ pub const Model = struct {
 
     text_model: TextModel,
     lm_head: zml.nn.Linear,
+    /// Loaded only to draft tokens, see `GenOptions.draft_tokens`.
+    mtp: ?Mtp,
 
     config: Config,
     gen_options: GenOptions,
@@ -156,6 +166,14 @@ pub const Model = struct {
             if (store.hasKey("lm_head.weight")) break :b "lm_head";
             break :b "model.language_model.embed_tokens";
         };
+        const mtp: ?Mtp = b: {
+            if (gen_options.draft_tokens == 0) break :b null;
+            if (config.text_config.mtp_num_hidden_layers != 1 or !store.hasKey("mtp.fc.weight")) {
+                log.err("Drafting tokens needs one multi-token prediction layer, the checkpoint has {d}", .{config.text_config.mtp_num_hidden_layers});
+                return error.MissingMtpLayer;
+            }
+            break :b try .init(store.withPrefix("mtp"), config);
+        };
         return .{
             .text_model = try .init(allocator, store.withPrefix("model.language_model"), config),
             .lm_head = .init(
@@ -163,6 +181,7 @@ pub const Model = struct {
                 null,
                 .d,
             ),
+            .mtp = mtp,
             .config = config,
             .gen_options = gen_options,
         };
@@ -208,6 +227,7 @@ pub const Model = struct {
     pub fn unloadBuffers(self: *zml.Bufferized(Model), allocator: std.mem.Allocator) void {
         TextModel.unloadBuffers(&self.text_model, allocator);
         zml.nn.Linear.unloadBuffers(&self.lm_head);
+        if (self.mtp) |*mtp| Mtp.unloadBuffers(mtp);
     }
     pub fn forward(
         self: Model,
@@ -271,6 +291,27 @@ pub const Sampler = struct {
             .rng = new_rng,
             .token_index = input.token_index.addConstant(1).reuseBuffer(input.token_index),
         };
+    }
+
+    pub const EveryTokenInput = struct {
+        sampler: Sampler,
+        hidden: zml.Tensor,
+        rng: zml.Tensor.Rng,
+    };
+
+    pub const EveryTokenOutput = struct {
+        tokens: zml.Tensor,
+        rng: zml.Tensor.Rng,
+    };
+
+    /// Samples a next token at every position of `hidden`, as speculative decoding does to
+    /// check each draft token against the model.
+    pub fn sampleEveryToken(input: EveryTokenInput) EveryTokenOutput {
+        const self = input.sampler;
+        const x = self.norm.forward(input.hidden);
+        const logits = self.lm_head.forward(x.withPartialTags(.{.d}), x.dtype()).rename(.{ .dout = .voc });
+        const next_tokens, const new_rng = zml.nn.sampleTokens(logits, self.gen_options.sampling_strategy, input.rng);
+        return .{ .tokens = next_tokens.convert(.u32), .rng = new_rng };
     }
 };
 
@@ -392,11 +433,28 @@ pub const TransformerLayer = struct {
         recurrent_state: zml.Tensor,
     };
 
+    pub const LinearAttnStepsInput = struct {
+        layer: TransformerLayer,
+        hidden: zml.Tensor,
+        cache: KvCache.GatedDeltaNetCache,
+        steps: KvCache.GatedDeltaNetSteps,
+    };
+
+    /// The cache is left as it was: the states after each position go to `steps` instead.
+    pub const LinearAttnStepsOutput = struct {
+        hidden: zml.Tensor,
+        conv_state: zml.Tensor,
+        recurrent_state: zml.Tensor,
+    };
+
     pub fn init(store: zml.io.TensorStore.View, config: Config, layer_index: usize) !TransformerLayer {
-        const is_full_attention = config.text_config.layer_types[layer_index] == .full_attention;
-        const attn: Attn = switch (is_full_attention) {
-            true => .{ .full_attention = try .init(store.withPrefix("self_attn"), config) },
-            false => .{ .linear_attention = .init(store.withPrefix("linear_attn"), config) },
+        return initType(store, config, config.text_config.layer_types[layer_index]);
+    }
+
+    pub fn initType(store: zml.io.TensorStore.View, config: Config, layer_type: LayerType) !TransformerLayer {
+        const attn: Attn = switch (layer_type) {
+            .full_attention => .{ .full_attention = try .init(store.withPrefix("self_attn"), config) },
+            .linear_attention => .{ .linear_attention = .init(store.withPrefix("linear_attn"), config) },
         };
         return .{
             .input_layernorm = RmsNorm.init(store.withPrefix("input_layernorm"), config.text_config.rms_norm_eps),
@@ -500,6 +558,31 @@ pub const TransformerLayer = struct {
             .hidden = mlp_output.add(x1).withPartitioning(.model, .{ .d = .replicated }).reuseBuffer(x0),
             .conv_state = updated_cache.conv_state,
             .recurrent_state = updated_cache.recurrent_state,
+        };
+    }
+
+    /// `forwardLinearAttn` over tokens that follow the cached ones, keeping the state after each.
+    pub fn forwardLinearAttnSteps(input: LinearAttnStepsInput) LinearAttnStepsOutput {
+        const self = input.layer;
+        const x0 = input.hidden;
+        const x0_replicated = x0.withPartitioning(.model, .{ .d = .replicated });
+        const normalized_x0 = self.input_layernorm.forward(x0_replicated);
+
+        const linear_attn = switch (self.attn) {
+            .linear_attention => |linear_attn| linear_attn,
+            .full_attention => unreachable,
+        };
+        const attention_output, const conv_states, const recurrent_states = linear_attn.forwardSteps(normalized_x0, input.cache);
+        const updated_steps = input.steps.update(input.cache.layer_index, conv_states, recurrent_states);
+
+        const x1 = attention_output.add(x0_replicated).withPartitioning(.model, .{ .d = .replicated });
+        const normalized_hidden = self.post_attention_layernorm.forward(x1);
+        const mlp_output = self.mlp.forward(normalized_hidden).withPartitioning(.model, .{ .d = .replicated });
+
+        return .{
+            .hidden = mlp_output.add(x1).withPartitioning(.model, .{ .d = .replicated }).reuseBuffer(x0),
+            .conv_state = updated_steps.conv_state,
+            .recurrent_state = updated_steps.recurrent_state,
         };
     }
 };
@@ -826,7 +909,9 @@ pub const GatedDeltaNet = struct {
         g: zml.Tensor,
         beta: zml.Tensor,
         initial_state: ?zml.Tensor,
-        active_length: zml.Tensor,
+        /// Without it, every position runs and the second result holds the state after each
+        /// position along `.step` rather than the last state.
+        active_length: ?zml.Tensor,
     ) struct { zml.Tensor, zml.Tensor } {
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(query.dim(.khd))));
         const query_norm = zml.nn.normalizeL2(query.rename(.{ .kh = .vh }), 1e-6);
@@ -853,6 +938,13 @@ pub const GatedDeltaNet = struct {
             }, .f32));
         };
 
+        const length = active_length orelse {
+            const result = zml.nn.GatedDeltaNet.forwardWithStates(query_f32, key_f32, value_f32, alpha_f32, beta_f32, .{ .s = initial_recurrent_state });
+            return .{
+                result.outputs.rename(.{ .h = .vh, .v = .vhd }).convert(query.dtype()),
+                result.states.rename(.{ .s = .step }).transpose(.{ .b, .step, .h, .k, .v }).rename(.{ .h = .vh, .k = .khd, .v = .vhd }),
+            };
+        };
         const result = zml.nn.GatedDeltaNet.forward(
             query_f32,
             key_f32,
@@ -860,7 +952,7 @@ pub const GatedDeltaNet = struct {
             alpha_f32,
             beta_f32,
             .{ .s = initial_recurrent_state },
-            active_length,
+            length,
         );
 
         return .{
@@ -946,6 +1038,23 @@ pub const GatedDeltaNet = struct {
             last_recurrent_state,
         );
         return .{ self.projectOutput(core_attn_out, rule.z), updated_cache };
+    }
+
+    /// `forward` over tokens that follow the cached state. Instead of updating the cache, it
+    /// returns the convolution and recurrent states after each token, along `.step`.
+    pub fn forwardSteps(self: GatedDeltaNet, x: zml.Tensor, cache: KvCache.GatedDeltaNetCache) struct { zml.Tensor, zml.Tensor, zml.Tensor } {
+        const left_pad = self.conv_kernel_size - 1;
+        const x_in = x.withPartitioning(.model, .{ .d = .replicated });
+        const conv_input = zml.Tensor.concatenate(&.{ cache.convState(), self.projectQkv(x_in) }, .s);
+        const rule = self.ruleInputs(x_in, convolveCached(conv_input, self.convKernel()));
+        const core_attn_out, const recurrent_states = recurrentGatedDeltaRule(rule.query, rule.key, rule.value, rule.g, rule.beta, cache.recurrentState(), null);
+
+        // The convolution state after token `i` is the `left_pad` inputs that end with it.
+        const conv_states = zml.Compiler.current().alloc(zml.Tensor, @intCast(x.dim(.s)));
+        for (conv_states, 1..) |*state, end| {
+            state.* = conv_input.slice(.s, .{ .start = @intCast(end), .end = @as(i64, @intCast(end)) + left_pad });
+        }
+        return .{ self.projectOutput(core_attn_out, rule.z), zml.Tensor.stack(conv_states, .s, .step), recurrent_states };
     }
 
     fn projectQkv(self: GatedDeltaNet, x_in: zml.Tensor) zml.Tensor {
@@ -1038,6 +1147,96 @@ pub const GatedDeltaNet = struct {
     }
 };
 
+/// The multi-token prediction head: from the model's hidden state at a position and the token
+/// that follows it, one full attention layer predicts the token after that. Its own hidden state
+/// feeds the next prediction, so the head drafts several tokens in a row.
+pub const Mtp = struct {
+    /// Everything but the final norm, which drafting applies through its `Sampler`.
+    block: Block,
+    norm: RmsNorm,
+
+    pub const Block = struct {
+        pre_fc_norm_embedding: RmsNorm,
+        pre_fc_norm_hidden: RmsNorm,
+        fc: zml.nn.Linear,
+        layer: TransformerLayer,
+    };
+
+    pub fn init(store: zml.io.TensorStore.View, config: Config) !Mtp {
+        const eps = config.text_config.rms_norm_eps;
+        return .{
+            .block = .{
+                .pre_fc_norm_embedding = .init(store.withPrefix("pre_fc_norm_embedding"), eps),
+                .pre_fc_norm_hidden = .init(store.withPrefix("pre_fc_norm_hidden"), eps),
+                .fc = .fromStore(store.withPrefix("fc"), .{ .dout, .d }, .d, .model, .{ .dout = .model, .d = .replicated }, .{ .dout = .model }),
+                .layer = try .initType(store.withPrefix("layers").withLayer(0), config, .full_attention),
+            },
+            .norm = .init(store.withPrefix("norm"), eps),
+        };
+    }
+
+    pub fn unloadBuffers(self: *zml.Bufferized(Mtp)) void {
+        RmsNorm.unloadBuffers(&self.block.pre_fc_norm_embedding);
+        RmsNorm.unloadBuffers(&self.block.pre_fc_norm_hidden);
+        zml.nn.Linear.unloadBuffers(&self.block.fc);
+        TransformerLayer.unloadBuffers(&self.block.layer);
+        RmsNorm.unloadBuffers(&self.norm);
+    }
+
+    pub const DraftInput = struct {
+        block: Block,
+        /// Normalizes `hidden`: the model's final norm for its hidden states, or `Mtp.norm` for
+        /// the head's own.
+        hidden_norm: RmsNorm,
+        /// Samples with `Mtp.norm` and the model's `lm_head`.
+        sampler: Sampler,
+        /// Hidden states before `hidden_norm`, one per position from `token_index`.
+        hidden: zml.Tensor,
+        /// `EmbedTokens.forward` of the token that follows each position of `hidden`. Taking the
+        /// embeddings rather than the tokens leaves out the embedding table, which can be the
+        /// sampler's `lm_head` too.
+        embedded: zml.Tensor,
+        token_index: zml.Tensor,
+        /// Positions to use; the draft follows the last of them.
+        active_length: zml.Tensor,
+        cache: KvCache.SelfAttnCache,
+        rng: zml.Tensor.Rng,
+    };
+
+    pub const DraftOutput = struct {
+        /// The drafted token, after the last active position's token.
+        tokens: zml.Tensor,
+        /// The head's hidden state at the last active position, to draft the next token.
+        hidden: zml.Tensor,
+        k: zml.Tensor,
+        v: zml.Tensor,
+        rng: zml.Tensor.Rng,
+    };
+
+    pub fn draft(input: DraftInput) DraftOutput {
+        const self = input.block;
+        const embedded = input.embedded.withPartitioning(.model, .{ .d = .replicated });
+        const hidden = input.hidden_norm.forward(input.hidden.withPartitioning(.model, .{ .d = .replicated }));
+        const fused = zml.Tensor.concatenate(&.{
+            self.pre_fc_norm_embedding.forward(embedded),
+            self.pre_fc_norm_hidden.forward(hidden),
+        }, .d);
+        const x = self.fc.forward(fused, fused.dtype()).rename(.{ .dout = .d }).withPartitioning(.model, .{ .d = .replicated });
+
+        const layer_output = TransformerLayer.forwardSelfAttn(.{
+            .layer = self.layer,
+            .hidden = x,
+            .token_index = input.token_index,
+            .cache = input.cache,
+        });
+        const last_index = input.active_length.convert(.i32).addConstant(-1);
+        const last_hidden = layer_output.hidden.slice(.s, .dyn(last_index, 1));
+
+        const sampled = Sampler.sampleEveryToken(.{ .sampler = input.sampler, .hidden = last_hidden, .rng = input.rng });
+        return .{ .tokens = sampled.tokens, .hidden = last_hidden, .k = layer_output.k, .v = layer_output.v, .rng = sampled.rng };
+    }
+};
+
 pub const RmsNorm = struct {
     weight: zml.Tensor,
     eps: f32 = 1e-6,
@@ -1097,7 +1296,10 @@ pub const KvCache = struct {
         pub const Buffers = zml.Bufferized(SelfAttnCache);
 
         pub fn init(config: Config, batch_dim: i64, max_seq_len: i64, dtype: zml.DataType, tp: *const zml.Mesh) SelfAttnCache {
-            const num_self_attn_layers = countLayers(config.text_config.layer_types, .full_attention);
+            return initLayers(config, countLayers(config.text_config.layer_types, .full_attention), batch_dim, max_seq_len, dtype, tp);
+        }
+
+        pub fn initLayers(config: Config, num_self_attn_layers: i64, batch_dim: i64, max_seq_len: i64, dtype: zml.DataType, tp: *const zml.Mesh) SelfAttnCache {
             const kv_shape = zml.Shape.init(.{
                 .b = batch_dim,
                 .layer = num_self_attn_layers,
@@ -1291,6 +1493,68 @@ pub const KvCache = struct {
                 .conv_state = self.conv_state.reuseBuffer(other.conv_state),
                 .recurrent_state = self.recurrent_state.reuseBuffer(other.recurrent_state),
                 .layer_index = self.layer_index.reuseBuffer(other.layer_index),
+            };
+        }
+    };
+
+    /// The `GatedDeltaNetCache` states after each token of a speculative verification, along
+    /// `.step`, until the number of accepted draft tokens says which one to keep.
+    pub const GatedDeltaNetSteps = struct {
+        conv_state: zml.Tensor,
+        recurrent_state: zml.Tensor,
+
+        pub fn init(cache: GatedDeltaNetCache, steps: i64) GatedDeltaNetSteps {
+            return .{
+                .conv_state = .fromShape(cache.conv_state.shape().insert(.s, .{ .step = steps })),
+                .recurrent_state = .fromShape(cache.recurrent_state.shape().insert(.vh, .{ .step = steps })),
+            };
+        }
+
+        pub fn initBuffer(self: GatedDeltaNetSteps, io: std.Io, platform: *const zml.Platform) !zml.Bufferized(GatedDeltaNetSteps) {
+            return .{
+                .conv_state = try zml.Buffer.uninitialized(io, platform, self.conv_state.shape(), .{}),
+                .recurrent_state = try zml.Buffer.uninitialized(io, platform, self.recurrent_state.shape(), .{}),
+            };
+        }
+
+        pub fn deinitBuffer(self: *zml.Bufferized(GatedDeltaNetSteps)) void {
+            self.conv_state.deinit();
+            self.recurrent_state.deinit();
+        }
+
+        /// Stores one layer's states, shaped like `GatedDeltaNet.forwardSteps` returns them.
+        pub fn update(self: GatedDeltaNetSteps, layer_index: zml.Tensor, conv_states: zml.Tensor, recurrent_states: zml.Tensor) GatedDeltaNetSteps {
+            return .{
+                .conv_state = self.conv_state.scatterSlices(
+                    .{ .layer = layer_index },
+                    conv_states.convert(self.conv_state.dtype()).transpose(self.conv_state.shape().drop(.layer)),
+                    .{ .indices_are_sorted = true, .update_fn = zml.Tensor.ScatterOpts.override },
+                ).reuseBuffer(self.conv_state),
+                .recurrent_state = self.recurrent_state.scatterSlices(
+                    .{ .layer = layer_index },
+                    recurrent_states.convert(self.recurrent_state.dtype()).transpose(self.recurrent_state.shape().drop(.layer)),
+                    .{ .indices_are_sorted = true, .update_fn = zml.Tensor.ScatterOpts.override },
+                ).reuseBuffer(self.recurrent_state),
+            };
+        }
+
+        pub const SelectInput = struct {
+            steps: GatedDeltaNetSteps,
+            conv_state: zml.Tensor,
+            recurrent_state: zml.Tensor,
+            step: zml.Tensor,
+        };
+
+        pub const SelectOutput = struct {
+            conv_state: zml.Tensor,
+            recurrent_state: zml.Tensor,
+        };
+
+        /// Overwrites the cache states of every layer with their states after token `step`.
+        pub fn select(input: SelectInput) SelectOutput {
+            return .{
+                .conv_state = input.steps.conv_state.slice(.step, .dynSingle(input.step)).reuseBuffer(input.conv_state),
+                .recurrent_state = input.steps.recurrent_state.slice(.step, .dynSingle(input.step)).reuseBuffer(input.recurrent_state),
             };
         }
     };

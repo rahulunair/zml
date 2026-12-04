@@ -39,6 +39,10 @@ pub const LoadedModel = union(ModelType) {
     ) !LoadedModel {
         const model_type = try detectModelType(allocator, io, repo);
         log.info("Detected model type: {}", .{model_type});
+        if (generation.draft_tokens > 0 and model_type != .qwen3_5) {
+            log.err("Drafting tokens is not supported for {}", .{model_type});
+            return error.SpeculativeDecodingUnsupported;
+        }
 
         return switch (model_type) {
             inline else => |t| @unionInit(

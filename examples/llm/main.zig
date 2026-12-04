@@ -18,6 +18,7 @@ const Args = struct {
     prompt: ?[]const u8 = null,
     seqlen: u32 = 2048,
     topk: u32 = 4,
+    draft_tokens: u32 = 0,
     backend: ?enum { stablehlo, cute, nki, metal } = null,
     profile: bool = false,
 
@@ -31,6 +32,9 @@ const Args = struct {
         \\   --prompt=<string>   Prompt to use for generation (default: none)
         \\   --seqlen=<number>   Sequence length (default: 2048)
         \\   --topk=<number>     Top-k sampling cutoff (default: 4)
+        \\   --draft-tokens=<number>
+        \\                       Tokens to draft per step with the model's multi-token prediction
+        \\                       head for speculative decoding (default: 0, off)
         \\   --backend=<text>    Attention backend to use ([stablehlo, cute, nki, metal], default: auto-selection)
         \\   --profile           Capture a PJRT profile for non-interactive runs and write a Perfetto trace
         \\
@@ -114,6 +118,7 @@ pub fn main(init: std.process.Init) !void {
         .sampling_strategy = .{
             .topk = args.topk,
         },
+        .draft_tokens = args.draft_tokens,
     };
 
     var model = try models.LoadedModel.load(allocator, io, repo, store.view(), generation);
