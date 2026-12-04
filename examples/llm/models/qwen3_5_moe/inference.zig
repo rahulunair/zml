@@ -172,44 +172,30 @@ pub fn run(runner: *KernelRunner, args: RunArgs) void {
                     .self_attn => |buffer| buffer,
                     .linear_attn => unreachable,
                 };
-                var layer_cache: zml.Bufferized(model.KvCache.SelfAttnCache) = .{
-                    .k = args.kv_cache_buffers.self_attn.k,
-                    .v = args.kv_cache_buffers.self_attn.v,
-                    .layer_index = index_buffer,
-                };
+                const cache = &args.kv_cache_buffers.self_attn;
                 layer.run(args.io, .{
                     .inputs = .{
                         .hidden = hidden_buffer,
                         .token_index = args.token_index_buffer.*,
-                        .cache = layer_cache,
+                        .cache = .{ .k = cache.k, .v = cache.v, .layer_index = index_buffer },
                     },
-                    .outputs = .{ .hidden = &hidden_buffer, .cache = &layer_cache },
+                    .outputs = .{ .hidden = &hidden_buffer, .k = &cache.k, .v = &cache.v },
                 }, .{});
-                args.kv_cache_buffers.self_attn.k = layer_cache.k;
-                args.kv_cache_buffers.self_attn.v = layer_cache.v;
-                layer_cache.layer_index.deinit();
             },
             .linear_attention => |*layer| {
                 const index_buffer = switch (layer_index_buffer) {
                     .linear_attn => |buffer| buffer,
                     .self_attn => unreachable,
                 };
-                var layer_cache: zml.Bufferized(model.KvCache.GatedDeltaNetCache) = .{
-                    .conv_state = args.kv_cache_buffers.gated_delta_net.conv_state,
-                    .recurrent_state = args.kv_cache_buffers.gated_delta_net.recurrent_state,
-                    .layer_index = index_buffer,
-                };
+                const cache = &args.kv_cache_buffers.gated_delta_net;
                 layer.run(args.io, .{
                     .inputs = .{
                         .hidden = hidden_buffer,
                         .active_length = args.active_length_buffer.*,
-                        .cache = layer_cache,
+                        .cache = .{ .conv_state = cache.conv_state, .recurrent_state = cache.recurrent_state, .layer_index = index_buffer },
                     },
-                    .outputs = .{ .hidden = &hidden_buffer, .cache = &layer_cache },
+                    .outputs = .{ .hidden = &hidden_buffer, .conv_state = &cache.conv_state, .recurrent_state = &cache.recurrent_state },
                 }, .{});
-                args.kv_cache_buffers.gated_delta_net.conv_state = layer_cache.conv_state;
-                args.kv_cache_buffers.gated_delta_net.recurrent_state = layer_cache.recurrent_state;
-                layer_cache.layer_index.deinit();
             },
         }
     }
