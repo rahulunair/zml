@@ -1005,6 +1005,9 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
 
                 // Grouped GEMM still needs a oneDNN lowering.
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_ragged_dot_grouped_gemm", false, upb_arena);
+                // Merging dots that share an input concatenates their other operands. Weights are
+                // executable arguments, so a merged projection copies its weights at every call.
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_dot_merger_threshold_mb", 0, upb_arena);
             },
             else => {},
         }
