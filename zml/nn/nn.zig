@@ -1817,6 +1817,48 @@ pub const GatedDeltaNet = struct {
             .state = .{ .s = final_state.s },
         };
     }
+
+    pub const OutputWithStates = struct {
+        /// Sequence of outputs with shape .{ .s, .h, .v }.
+        outputs: Tensor,
+        /// Recurrent state after each position, with shape .{ .s, .h, .v, .k }.
+        states: Tensor,
+    };
+
+    /// Runs the recurrence over every position like `forward`, and also returns the state after
+    /// each one, so a caller can resume from any prefix of the sequence. Speculative decoding
+    /// needs this to drop rejected draft tokens. The steps are unrolled, so keep `.s` short.
+    pub fn forwardWithStates(
+        queries: Tensor,
+        keys: Tensor,
+        values: Tensor,
+        alphas: Tensor,
+        betas: Tensor,
+        initial_state: Input,
+    ) OutputWithStates {
+        const steps: usize = @intCast(queries.dim(.s));
+        const gdn: GatedDeltaNet = .{
+            .queries = queries,
+            .keys = keys,
+            .values = values,
+            .alphas = alphas,
+            .betas = betas,
+            .active_length = .scalar(steps, .i32),
+        };
+        var state: GatedDeltaNet.State = .{
+            .step = .scalar(0, .i32),
+            .s = initial_state.s,
+            .outputs = .zeroes(values.shape()),
+        };
+        validateInitialState(gdn, state);
+
+        const states = zml.Compiler.current().alloc(Tensor, steps);
+        for (states) |*step_state| {
+            state = gdn.body(state);
+            step_state.* = state.s;
+        }
+        return .{ .outputs = state.outputs, .states = Tensor.stack(states, 0, .s) };
+    }
 };
 
 test "gated delta net" {
@@ -1972,6 +2014,74 @@ test "gated delta net" {
         .absolute_tolerance = 1e-4,
         .relative_tolerance = 1e-4,
     });
+}
+
+test "gated delta net with states" {
+    const platform = zml.testing.env();
+    const io = std.testing.io;
+
+    const queries: zml.Tensor = .init(.{ .s = 2, .h = 2, .k = 2 }, .f32);
+    const keys: zml.Tensor = .init(.{ .s = 2, .h = 2, .k = 2 }, .f32);
+    const values: zml.Tensor = .init(.{ .s = 2, .h = 2, .v = 2 }, .f32);
+    const alphas: zml.Tensor = .init(.{ .s = 2, .h = 2 }, .f32);
+    const betas: zml.Tensor = .init(.{ .s = 2, .h = 2 }, .f32);
+    const initial_s: zml.Tensor = .init(.{ .h = 2, .v = 2, .k = 2 }, .f32);
+
+    var exe = try platform.compileFn(
+        std.testing.allocator,
+        io,
+        GatedDeltaNet.forwardWithStates,
+        .{ queries, keys, values, alphas, betas, .{ .s = initial_s } },
+        .{},
+    );
+    defer exe.deinit();
+
+    // The inputs of the "gated delta net" test: its one- and two-step results are the states here.
+    var buffers = [_]zml.Buffer{
+        try .fromBytes(io, platform, queries.shape(), std.mem.sliceAsBytes(&[2][2][2]f32{
+            .{ .{ 1.0, 0.0 }, .{ 0.0, 1.0 } },
+            .{ .{ 1.0, 1.0 }, .{ 1.0, -1.0 } },
+        })),
+        try .fromBytes(io, platform, keys.shape(), std.mem.sliceAsBytes(&[2][2][2]f32{
+            .{ .{ 1.0, 2.0 }, .{ 0.0, 1.0 } },
+            .{ .{ 2.0, 1.0 }, .{ 1.0, 0.0 } },
+        })),
+        try .fromBytes(io, platform, values.shape(), std.mem.sliceAsBytes(&[2][2][2]f32{
+            .{ .{ 3.0, 1.0 }, .{ 2.0, 4.0 } },
+            .{ .{ 1.0, 5.0 }, .{ 3.0, 0.0 } },
+        })),
+        try .fromBytes(io, platform, alphas.shape(), std.mem.sliceAsBytes(&[2][2]f32{ .{ 0.5, 0.25 }, .{ 0.8, 0.6 } })),
+        try .fromBytes(io, platform, betas.shape(), std.mem.sliceAsBytes(&[2][2]f32{ .{ 1.0, 0.5 }, .{ 0.75, 1.0 } })),
+        try .fromBytes(io, platform, initial_s.shape(), std.mem.sliceAsBytes(&[2][2][2]f32{
+            .{ .{ 1.0, 0.0 }, .{ 0.0, 1.0 } },
+            .{ .{ 2.0, 1.0 }, .{ 1.0, 0.0 } },
+        })),
+    };
+    defer for (&buffers) |*buffer| buffer.deinit();
+
+    var result: zml.Bufferized(GatedDeltaNet.OutputWithStates) = undefined;
+    var runner = try exe.runner(std.testing.allocator);
+    defer runner.deinit(std.testing.allocator);
+    runner.run(io, .{ buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], .{ .s = buffers[5] } }, .{&result}, .{ .wait = true });
+    defer result.outputs.deinit();
+    defer result.states.deinit();
+
+    const expected_outputs: zml.Slice = .init(
+        zml.Shape.init(.{ 2, 2, 2 }, .f32),
+        std.mem.sliceAsBytes(&[2][2][2]f32{
+            .{ .{ 3.0, 0.0 }, .{ 1.125, 2.0 } },
+            .{ .{ -11.15, 10.75 }, .{ 2.325, -1.2 } },
+        }),
+    );
+    const expected_states: zml.Slice = .init(
+        zml.Shape.init(.{ 2, 2, 2, 2 }, .f32),
+        std.mem.sliceAsBytes(&[2][2][2][2]f32{
+            .{ .{ .{ 3.0, 5.0 }, .{ 0.0, 0.5 } }, .{ .{ 0.5, 1.125 }, .{ 0.25, 2.0 } } },
+            .{ .{ .{ -9.3, -1.85 }, .{ 6.9, 3.85 } }, .{ .{ 3.0, 0.675 }, .{ 0.0, 1.2 } } },
+        }),
+    );
+    try zml.testing.expectClose(io, expected_outputs, result.outputs, .{ .absolute_tolerance = 1e-4, .relative_tolerance = 1e-4 });
+    try zml.testing.expectClose(io, expected_states, result.states, .{ .absolute_tolerance = 1e-4, .relative_tolerance = 1e-4 });
 }
 
 /// Options controlling generation. The default values correspond to greedy decoding.
