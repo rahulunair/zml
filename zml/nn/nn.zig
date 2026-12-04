@@ -78,7 +78,9 @@ pub const Linear = struct {
             // `xla.scaled_dot` has no zero points: INT4 groups dequantize ahead of an ordinary dot.
             if (q.scheme == .int4_group) {
                 const weight = quantization.dequantizeInt4(self.weight, q, self.tag, x.dtype());
-                const y = x.dot(weight, self.tag).convert(out_dtype);
+                const rows = @divExact(x.shape().count(), @as(usize, @intCast(x.dim(self.tag))));
+                const product = if (rows <= max_reduction_rows) dotByReduction(x, weight, self.tag) else x.dot(weight, self.tag);
+                const y = product.convert(out_dtype);
                 return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
             }
             if (quantization.quantizeInput(q, x, self.tag, zml.Compiler.current().platform)) |input| {
@@ -88,6 +90,37 @@ pub const Linear = struct {
         }
         const y = x.dot(self.weight.convert(x.dtype()), self.tag).convert(out_dtype);
         return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
+    }
+
+    /// Inputs with up to this many rows, as in decoding, take `dotByReduction`.
+    const max_reduction_rows = 8;
+
+    /// `x.dot(weight, tag)` as one product summed over `tag` per row of `x`. XLA fuses each sum
+    /// with what computes `weight`, such as a dequantization, and merges the sums of all rows
+    /// into one kernel that reads `weight` once. A dot would have the whole dequantized weight
+    /// written out first, which costs several times more than reading the packed weight when `x`
+    /// has only a few rows.
+    fn dotByReduction(x: Tensor, weight: Tensor, tag: Shape.Tag) Tensor {
+        const depth = x.dim(tag);
+        const rows: usize = @intCast(@divExact(@as(i64, @intCast(x.shape().count())), depth));
+        const flat = x.transpose(x.shape().drop(tag).insertTag(.last, depth, tag)).reshape(.{ rows, depth });
+        const row_shape = Shape.init(.{depth}, .f32).setTag(0, tag);
+        const w = weight.convert(.f32);
+
+        const sums = zml.Compiler.current().alloc(Tensor, rows);
+        for (sums, 0..) |*sum, row| {
+            const x_row = flat.slice(0, .single(@intCast(row))).convert(.f32).reshape(row_shape);
+            sum.* = w.mul(x_row.broad(w.shape())).sum(tag).squeeze(tag);
+        }
+
+        var output_shape = weight.shape().drop(tag);
+        var axis: usize = 0;
+        for (0..x.rank()) |i| {
+            if (i == x.axis(tag)) continue;
+            output_shape = output_shape.insertTag(axis, x.dim(i), x.shape().tag(i));
+            axis += 1;
+        }
+        return Tensor.stack(sums, 0, .rows).reshape(output_shape.withDtype(.f32)).convert(x.dtype());
     }
 
     /// Apply this layer to reusable quantized activation values and scales.
@@ -347,11 +380,16 @@ test "block128 scaled dot layouts" {
 }
 
 test "int4_group Linear matches a host dequantized matmul" {
+    // A few rows take `Linear.dotByReduction`, more take a dot.
+    try expectInt4LinearMatchesHost(3);
+    try expectInt4LinearMatchesHost(16);
+}
+
+fn expectInt4LinearMatchesHost(comptime m: usize) !void {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const platform = zml.testing.env();
 
-    const m = 3;
     const n = 16;
     const k = 256;
     const group = 128;
