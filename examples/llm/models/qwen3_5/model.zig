@@ -370,9 +370,12 @@ pub const TransformerLayer = struct {
         cache: KvCache.SelfAttnCache,
     };
 
+    /// The layer returns only the cache tensors it updates. Returning the layer index too would
+    /// make XLA copy that input into a new buffer at every call.
     pub const SelfAttnOutput = struct {
         hidden: zml.Tensor,
-        cache: KvCache.SelfAttnCache,
+        k: zml.Tensor,
+        v: zml.Tensor,
     };
 
     pub const LinearAttnInput = struct {
@@ -382,9 +385,11 @@ pub const TransformerLayer = struct {
         cache: KvCache.GatedDeltaNetCache,
     };
 
+    /// See `SelfAttnOutput`.
     pub const LinearAttnOutput = struct {
         hidden: zml.Tensor,
-        cache: KvCache.GatedDeltaNetCache,
+        conv_state: zml.Tensor,
+        recurrent_state: zml.Tensor,
     };
 
     pub fn init(store: zml.io.TensorStore.View, config: Config, layer_index: usize) !TransformerLayer {
@@ -462,7 +467,7 @@ pub const TransformerLayer = struct {
             .full_attention => |self_attn| self_attn,
             .linear_attention => unreachable,
         };
-        const attention_output, const updated_kv_cache = self_attn.forward(normalized_x0, input.token_index, input.cache);
+        const attention_output, const updated_cache = self_attn.forward(normalized_x0, input.token_index, input.cache);
 
         const x1 = attention_output.add(x0_replicated).withPartitioning(.model, .{ .d = .replicated });
         const normalized_hidden = self.post_attention_layernorm.forward(x1);
@@ -470,7 +475,8 @@ pub const TransformerLayer = struct {
 
         return .{
             .hidden = mlp_output.add(x1).withPartitioning(.model, .{ .d = .replicated }).reuseBuffer(x0),
-            .cache = updated_kv_cache,
+            .k = updated_cache.k,
+            .v = updated_cache.v,
         };
     }
 
@@ -484,7 +490,7 @@ pub const TransformerLayer = struct {
             .linear_attention => |linear_attn| linear_attn,
             .full_attention => unreachable,
         };
-        const attention_output, const updated_kv_cache = linear_attn.forward(normalized_x0, input.cache, input.active_length);
+        const attention_output, const updated_cache = linear_attn.forward(normalized_x0, input.cache, input.active_length);
 
         const x1 = attention_output.add(x0_replicated).withPartitioning(.model, .{ .d = .replicated });
         const normalized_hidden = self.post_attention_layernorm.forward(x1);
@@ -492,7 +498,8 @@ pub const TransformerLayer = struct {
 
         return .{
             .hidden = mlp_output.add(x1).withPartitioning(.model, .{ .d = .replicated }).reuseBuffer(x0),
-            .cache = updated_kv_cache,
+            .conv_state = updated_cache.conv_state,
+            .recurrent_state = updated_cache.recurrent_state,
         };
     }
 };
